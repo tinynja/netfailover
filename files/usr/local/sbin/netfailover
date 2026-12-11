@@ -51,7 +51,19 @@ set_wired_metric() {
   nmcli device reapply "$WIRED_DEV" >/dev/null 2>&1 || true
 }
 
+# Give Wi-Fi the same MAC as Ethernet, whichever machine this runs on
+sync_wifi_mac() {
+  local want have
+  want=$(tr a-f A-F < /sys/class/net/"$WIRED_DEV"/address)
+  have=$(nmcli -g 802-11-wireless.cloned-mac-address con show "$WIFI_CON" | tr -d '\\' | tr a-f A-F)
+  if [ -n "$want" ] && [ "$want" != "$have" ]; then
+    log "Setting $WIFI_CON MAC to $want (was ${have:-unset})"
+    nmcli con modify "$WIFI_CON" 802-11-wireless.cloned-mac-address "$want"
+  fi
+}
+
 wifi_up() {
+  sync_wifi_mac
   nmcli --wait 30 con up "$WIFI_CON" >/dev/null 2>&1 || log "Wi-Fi did not connect; will retry"
 }
 
