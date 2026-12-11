@@ -1,0 +1,14 @@
+[Unit]
+Description=Ethernet to Wi-Fi failover (single MAC)
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/netfailover
+ExecStart=/usr/local/sbin/netfailover
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

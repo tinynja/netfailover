@@ -1,0 +1,5 @@
+# netfailover tuning (defaults shown). Uncomment and change to override.
+#INTERVAL=5
+#FAIL_THRESHOLD=3
+#RECOVER_THRESHOLD=3
+#STARTUP_GRACE=45

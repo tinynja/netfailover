@@ -1,0 +1,139 @@
+#!/bin/bash
+# netfailover: use Ethernet when it works, fall back to Wi-Fi when it doesn't.
+# Both connections share one MAC, so the router gives the same IP either way.
+# Health check: ping the default gateway through Ethernet.
+# Checks every INTERVAL seconds, and immediately when Ethernet's link changes.
+#
+# Switching back to Ethernet:
+#   - after a link failure (cable unplugged): as soon as one check passes
+#   - after failed pings (link up, path dead): after RECOVER_THRESHOLD good checks in a row
+set -u
+
+WIRED_DEV=${WIRED_DEV:-eth0}
+WIRED_CON=${WIRED_CON:-eth0}
+WIFI_CON=${WIFI_CON:-wlan0}
+INTERVAL=${INTERVAL:-5}                    # seconds between checks
+FAST_INTERVAL=${FAST_INTERVAL:-1}          # seconds between checks while waiting for a replugged cable
+FAIL_THRESHOLD=${FAIL_THRESHOLD:-3}        # failed checks before switching to Wi-Fi
+RECOVER_THRESHOLD=${RECOVER_THRESHOLD:-3}  # good checks before switching back after failed pings
+STARTUP_GRACE=${STARTUP_GRACE:-45}         # seconds to wait for Ethernet at boot
+METRIC_PREFERRED=${METRIC_PREFERRED:-100}
+METRIC_DEMOTED=${METRIC_DEMOTED:-700}
+
+CUR_TARGET=""                              # default gateway currently being pinged
+WAIT=$INTERVAL                             # how long the next wait lasts
+reason=""                                  # why we are on Wi-Fi: "link" or "ping"
+
+log() { echo "$*"; }   # goes to the journal: journalctl -u netfailover
+
+update_target() {
+  local gw
+  gw=$(nmcli -g IP4.GATEWAY device show "$WIRED_DEV" 2>/dev/null)          # Ethernet's gateway
+  [ -z "$gw" ] && gw=$(ip -4 route show default | awk '{print $3; exit}')  # else any default route
+  if [ -n "$gw" ] && [ "$gw" != "$CUR_TARGET" ]; then
+    log "Health check target: $gw"
+    CUR_TARGET=$gw
+  fi
+  # if none is found, keep the last known gateway
+}
+
+carrier_up()    { [ "$(cat /sys/class/net/$WIRED_DEV/carrier 2>/dev/null)" = 1 ]; }
+wired_has_ip()  { ip -4 -o addr show dev "$WIRED_DEV" | grep -q ' inet '; }
+wired_ping() {
+  update_target
+  [ -n "$CUR_TARGET" ] && ping -I "$WIRED_DEV" -c 1 -W 1 -q "$CUR_TARGET" >/dev/null 2>&1
+}
+wired_healthy() { carrier_up && wired_has_ip && wired_ping; }
+wifi_active()   { nmcli -t -f NAME con show --active | grep -qx "$WIFI_CON"; }
+
+set_wired_metric() {
+  nmcli con modify "$WIRED_CON" ipv4.route-metric "$1"
+  nmcli device reapply "$WIRED_DEV" >/dev/null 2>&1 || true
+}
+
+wifi_up() {
+  nmcli --wait 30 con up "$WIFI_CON" >/dev/null 2>&1 || log "Wi-Fi did not connect; will retry"
+}
+
+# go_wifi <message> <reason: link|ping>
+go_wifi() {
+  log "Switching to Wi-Fi: $1"
+  reason=$2
+  set_wired_metric "$METRIC_DEMOTED"
+  wifi_up
+  state=wifi; good=0; bad=0
+}
+
+go_wired() {
+  log "Switching to Ethernet: $1"
+  set_wired_metric "$METRIC_PREFERRED"
+  nmcli con down "$WIFI_CON" >/dev/null 2>&1 || true
+  state=wired; good=0; bad=0; reason=""
+}
+
+# --- Wake up immediately on Ethernet link changes, otherwise every WAIT seconds ---
+exec 3< <(ip -o monitor link dev "$WIRED_DEV")
+
+wait_event() {
+  local rc
+  read -r -t "$WAIT" -u 3 _; rc=$?
+  if [ "$rc" -eq 0 ]; then
+    while read -r -t 0.5 -u 3 _; do :; done          # an event: skip any extra lines that came with it
+  elif [ "$rc" -le 128 ]; then
+    sleep "$WAIT"                                    # the monitor stopped: fall back to plain polling
+  fi
+  return 0
+}
+
+# --- Startup: give Ethernet a moment to come up before deciding ---
+waited=0
+while carrier_up && ! wired_healthy && [ "$waited" -lt "$STARTUP_GRACE" ]; do
+  sleep 3; waited=$((waited + 3))
+done
+
+if wired_healthy; then
+  go_wired "startup, Ethernet healthy"
+elif carrier_up; then
+  go_wifi "startup, Ethernet link up but not working" ping
+else
+  go_wifi "startup, no Ethernet link" link
+fi
+
+# --- Main loop ---
+while wait_event; do
+  WAIT=$INTERVAL
+
+  if [ "$state" = wired ]; then
+    wifi_active && nmcli con down "$WIFI_CON" >/dev/null 2>&1   # keep Wi-Fi off
+    if ! carrier_up; then
+      go_wifi "cable unplugged or link down" link
+      continue
+    fi
+    if wired_healthy; then
+      bad=0
+    else
+      bad=$((bad + 1))
+      log "Ethernet check failed ($bad/$FAIL_THRESHOLD)"
+      [ "$bad" -ge "$FAIL_THRESHOLD" ] && go_wifi "$bad failed checks in a row" ping
+    fi
+
+  else
+    if [ "$reason" = link ]; then
+      # Link failure: switch back as soon as Ethernet works again
+      if wired_healthy; then
+        go_wired "link restored and Ethernet working"
+        continue
+      fi
+      # Link is back but Ethernet isn't ready yet (usually waiting for DHCP): check again soon
+      carrier_up && WAIT=$FAST_INTERVAL
+    else
+      # Failed pings: wait for several good checks in a row
+      if wired_healthy; then good=$((good + 1)); else good=0; fi
+      if [ "$good" -ge "$RECOVER_THRESHOLD" ]; then
+        go_wired "Ethernet healthy for $good checks"
+        continue
+      fi
+    fi
+    wifi_active || wifi_up
+  fi
+done
